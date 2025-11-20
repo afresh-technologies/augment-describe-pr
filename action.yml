@@ -18,6 +18,10 @@ inputs:
   repo_name:
     description: "The full name (owner/repo) of the repository"
     required: true
+  description_target:
+    description: "Where to apply the generated description: 'body' (default) or 'comment'."
+    required: false
+    default: "body"
   custom_guidelines:
     description: "Optional custom guidelines to include in PR description generation. Provide additional instructions or requirements specific to your project."
     required: false
@@ -38,12 +42,72 @@ inputs:
 runs:
   using: "composite"
   steps:
+    - name: Create placeholder description comment (comment mode)
+      if: ${{ inputs.description_target == 'comment' }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+        REPO_NAME: ${{ inputs.repo_name }}
+        PULL_NUMBER: ${{ inputs.pull_number }}
+      run: |
+        set -e
+        base="https://api.github.com"
+        repo="${REPO_NAME}"
+        pr="${PULL_NUMBER}"
+        marker='<!-- augment-describe-pr -->'
+        title='# AI Description'
+        header_prefix=$(printf '%s\n\n%s' "$marker" "$title")
+
+        auth=(-H "Authorization: Bearer ${GITHUB_TOKEN}"
+              -H "Accept: application/vnd.github+json"
+              -H "X-GitHub-Api-Version: 2022-11-28")
+
+        # Check for existing Augment description comment
+        comments=$(curl -sS "${base}/repos/${repo}/issues/${pr}/comments?per_page=100" "${auth[@]}")
+        comment_id=$(echo "$comments" | jq -r --arg marker "$marker" '
+          map(select((.body // "") | startswith($marker)))
+          | .[0].id // empty')
+
+        # If it already exists, keep it (position is determined by creation time)
+        if [ -n "$comment_id" ]; then
+          exit 0
+        fi
+
+        # Otherwise, create a fast placeholder comment that will be updated later
+        placeholder_body="${header_prefix}$'\n\n'Generating ..."
+        placeholder_json=$(jq -n --arg body "$placeholder_body" '{body:$body}')
+
+        curl -sS -X POST "${base}/repos/${repo}/issues/${pr}/comments" "${auth[@]}" \
+          -d "$placeholder_json"
+
     - name: Checkout PR Head
       uses: actions/checkout@3df4ab11eba7bda6032a0b82a6bb43b11571feac # v4.0.0
       with:
         token: ${{ inputs.github_token }}
         ref: refs/pull/${{ inputs.pull_number }}/head
         fetch-depth: ${{ inputs.fetch_depth }}
+
+    - name: Capture original PR body
+      if: ${{ inputs.description_target == 'comment' }}
+      id: capture_pr
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+        REPO_NAME: ${{ inputs.repo_name }}
+        PULL_NUMBER: ${{ inputs.pull_number }}
+      run: |
+        set -e
+        api="https://api.github.com/repos/${REPO_NAME}/pulls/${PULL_NUMBER}"
+        body=$(curl -sS \
+          -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+          -H "Accept: application/vnd.github+json" \
+          -H "X-GitHub-Api-Version: 2022-11-28" \
+          "$api" | jq -r '.body // ""')
+        {
+          echo "original_body<<EOF"
+          printf '%s\n' "$body"
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
 
     - name: Prepare Custom Context
       id: custom_context
@@ -71,3 +135,55 @@ runs:
         model: ${{ inputs.model }}
         rules: ${{ inputs.rules }}
         mcp_configs: ${{ inputs.mcp_configs }}
+
+    - name: Post / update description comment and restore body
+      if: ${{ inputs.description_target == 'comment' }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+        REPO_NAME: ${{ inputs.repo_name }}
+        PULL_NUMBER: ${{ inputs.pull_number }}
+        ORIGINAL_BODY: ${{ steps.capture_pr.outputs.original_body }}
+      run: |
+        set -e
+        base="https://api.github.com"
+        repo="${REPO_NAME}"
+        pr="${PULL_NUMBER}"
+        marker='<!-- augment-describe-pr -->'
+        title='# AI Description'
+        header_prefix=$(printf '%s\n\n%s' "$marker" "$title")
+
+        auth=(-H "Authorization: Bearer ${GITHUB_TOKEN}"
+              -H "Accept: application/vnd.github+json"
+              -H "X-GitHub-Api-Version: 2022-11-28")
+
+        # 1. Read AI-generated body from the PR
+        ai_body=$(curl -sS "${auth[@]}" \
+          "${base}/repos/${repo}/pulls/${pr}" | jq -r '.body // ""')
+
+        # 2. Build comment body with a stable marker
+        comment_body="${header_prefix}"$'\n\n'"${ai_body}"
+        comment_json=$(jq -n --arg body "$comment_body" '{body:$body}')
+
+        # 3. Find existing marker comment, if any
+        comments=$(curl -sS "${auth[@]}" \
+          "${base}/repos/${repo}/issues/${pr}/comments?per_page=100")
+        comment_id=$(echo "$comments" | jq -r --arg marker "$marker" '
+          map(select((.body // "") | startswith($marker)))
+          | .[0].id // empty')
+
+        if [ -n "$comment_id" ]; then
+          curl -sS -X PATCH "${auth[@]}" \
+            "${base}/repos/${repo}/issues/comments/${comment_id}" \
+            -d "$comment_json"
+        else
+          curl -sS -X POST "${auth[@]}" \
+            "${base}/repos/${repo}/issues/${pr}/comments" \
+            -d "$comment_json"
+        fi
+
+        # 4. Restore the original PR body (may be empty)
+        restore_json=$(jq -n --arg body "$ORIGINAL_BODY" '{body:$body}')
+        curl -sS -X PATCH "${auth[@]}" \
+          "${base}/repos/${repo}/pulls/${pr}" \
+          -d "$restore_json"

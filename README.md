@@ -73,17 +73,18 @@ Each example includes a complete workflow file that you can copy to your `.githu
 
 ## Inputs
 
-| Input                  | Description                                           | Required | Example                                             |
-| ---------------------- | ----------------------------------------------------- | -------- | --------------------------------------------------- |
-| `augment_session_auth` | Augment session authentication JSON (store as secret) | Yes      | `${{ secrets.AUGMENT_SESSION_AUTH }}`               |
-| `github_token`         | GitHub token with `repo` scopes                       | Yes      | `${{ secrets.GITHUB_TOKEN }}`                       |
-| `pull_number`          | The number of the pull request being described        | Yes      | `${{ github.event.pull_request.number }}`           |
-| `repo_name`            | The full name (owner/repo) of the repository          | Yes      | `${{ github.repository }}`                          |
-| `custom_guidelines`    | Custom guidelines for PR descriptions (optional)      | No       | See [Custom Guidelines](#custom-guidelines) section |
-| `model`                | Optional model to use for generation                  | No       | e.g. `sonnet4`, from `auggie --list-models`         |
-| `rules`                | JSON array of rules file paths forwarded to agent     | No       | `[".augment/rules.md"]`                             |
-| `mcp_configs`          | JSON array of MCP config paths forwarded to agent     | No       | `[".augment/mcp.md"]`                               |
-| `fetch_depth`          | Optional fetch depth for git checkout (default: 0)    | No       | `10` for shallow clones, `0` for full history       |
+| Input                  | Description                                           | Required | Example                                               |
+| ---------------------- | ----------------------------------------------------- | -------- | ----------------------------------------------------- |
+| `augment_session_auth` | Augment session authentication JSON (store as secret) | Yes      | `${{ secrets.AUGMENT_SESSION_AUTH }}`                 |
+| `github_token`         | GitHub token with `repo` scopes                       | Yes      | `${{ secrets.GITHUB_TOKEN }}`                         |
+| `pull_number`          | The number of the pull request being described        | Yes      | `${{ github.event.pull_request.number }}`             |
+| `repo_name`            | The full name (owner/repo) of the repository          | Yes      | `${{ github.repository }}`                            |
+| `description_target`   | Where to apply the description                        | No       | See [Description Target](#description-target) section |
+| `custom_guidelines`    | Custom guidelines for PR descriptions (optional)      | No       | See [Custom Guidelines](#custom-guidelines) section   |
+| `model`                | Optional model to use for generation                  | No       | e.g. `sonnet4`, from `auggie --list-models`           |
+| `rules`                | JSON array of rules file paths forwarded to agent     | No       | `[".augment/rules.md"]`                               |
+| `mcp_configs`          | JSON array of MCP config paths forwarded to agent     | No       | `[".augment/mcp.md"]`                                 |
+| `fetch_depth`          | Optional fetch depth for git checkout (default: 0)    | No       | `10` for shallow clones, `0` for full history         |
 
 ## How It Works
 
@@ -91,7 +92,7 @@ Each example includes a complete workflow file that you can copy to your `.githu
 2. **Data Gathering**: Fetches PR metadata, changed files, and diff content from GitHub API
 3. **Template Rendering**: Uses Nunjucks templates to create a structured instruction for the AI
 4. **AI Processing**: Calls the Augment Agent to analyze the changes and generate a description
-5. **PR Update**: The Augment Agent updates the PR description with the generated content
+5. **PR Update**: By default, the Augment Agent updates the PR description with the generated content. In comment-only mode, the action captures that description in a dedicated PR comment and restores the original body.
 
 ## Performance Optimization
 
@@ -106,6 +107,12 @@ For large repositories with long history, you can use the `fetch_depth` paramete
 ```
 
 This can significantly reduce checkout time for repositories with extensive history while still providing enough context for PR description generation.
+
+## Description Target
+
+By default, the AI-generated description is posted in the PR body, overwriting any existing, human-authored content. To post the AI-generated description in a dedicated, updatable comment instead, set `description_target: comment`. In this mode, the action restores the original PR body after generation and maintains a single comment starting with `<!-- augment-describe-pr -->` that is updated on each run.  In this mode, the underlying Augment Agent still sets the PR description once, then the action immediately copies that text into the comment and restores the original body. This means the PR body is *transiently* changed during the run, but its final state after the job completes will be identical to the original.
+
+> Why? Currently, the underlying `augmentcode/augment-agent` action exposes the generated PR description *only* by directly updating the PR body.  It does not provide an output-only / no-side-effect mode that returns the description as data. From this composite action we can't change that behavior, only observe its effects via the GitHub API. The most reliable way to capture the description today is to let the agent set the body once, read that text back, post it in the dedicated comment, and then restore the original body. If and when `augmentcode/augment-agent` gains an official "output-only" interface, this mode can be changed to avoid touching the PR body at all.
 
 ## Custom Guidelines
 
@@ -130,5 +137,5 @@ The action requires the following GitHub token permissions:
 ```yaml
 permissions:
   contents: read # To checkout the repository and read files
-  pull-requests: write # To update PR descriptions
+  pull-requests: write # To update PR descriptions and comments
 ```
